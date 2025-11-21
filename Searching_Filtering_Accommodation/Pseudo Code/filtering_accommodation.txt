@@ -1,0 +1,78 @@
+FUNCTION filter_results(accommodations, search_request)
+    // INPUT: 
+    //   - accommodations: List of {id, name, location, type, tags, ...}
+    //   - search_request: {lat, lon, radius, tags}
+    // OUTPUT: Filtered list of accommodations
+    
+    // === PHASE 1: INITIALIZATION ===
+    SET filtered = EMPTY_LIST
+    
+    EXTRACT center_lat, center_lon FROM search_request
+    SET max_distance = search_request.radius / 1000  // Convert m to km
+    SET required_tags = GET(search_request, 'tags', DEFAULT=[])
+    
+    // === PHASE 2: FILTERING LOOP ===
+    FOR EACH acc IN accommodations DO
+        
+        // Step 1: Extract location
+        (acc_lat, acc_lon) = acc.location  // Unpack tuple
+        
+        // Step 2: Calculate distance using Haversine
+        distance = haversine_distance(center_lat, center_lon, acc_lat, acc_lon)
+        
+        // Step 3: FILTER #1 - Distance filter
+        IF distance > max_distance THEN
+            CONTINUE  // Skip this accommodation
+        END IF
+        
+        // Step 4: FILTER #2 - Tag matching filter
+        IF required_tags IS NOT EMPTY THEN
+            // Check if at least 1 tag matches
+            has_match = FALSE
+            
+            FOR EACH tag IN required_tags DO
+                IF tag IN acc.tags THEN
+                    has_match = TRUE
+                    BREAK
+                END IF
+            END FOR
+            
+            IF NOT has_match THEN
+                CONTINUE  // Skip this accommodation
+            END IF
+        END IF
+        
+        // Step 5: Passed all filters - Add to result
+        acc.distance = distance  // Assign calculated distance
+        APPEND acc TO filtered
+        
+    END FOR
+    
+    // === PHASE 3: RETURN ===
+    RETURN filtered
+    
+END FUNCTION
+
+
+// === HELPER FUNCTION ===
+FUNCTION haversine_distance(lat1, lon1, lat2, lon2)
+    // Convert degrees to radians
+    lat1_rad = TO_RADIANS(lat1)
+    lon1_rad = TO_RADIANS(lon1)
+    lat2_rad = TO_RADIANS(lat2)
+    lon2_rad = TO_RADIANS(lon2)
+    
+    // Calculate deltas
+    dlat = lat2_rad - lat1_rad
+    dlon = lon2_rad - lon1_rad
+    
+    // Haversine formula
+    a = SIN(dlat/2)² + COS(lat1_rad) × COS(lat2_rad) × SIN(dlon/2)²
+    c = 2 × ARCSIN(SQRT(a))
+    
+    // Earth radius in km
+    R = 6371
+    
+    RETURN R × c
+    
+END FUNCTION

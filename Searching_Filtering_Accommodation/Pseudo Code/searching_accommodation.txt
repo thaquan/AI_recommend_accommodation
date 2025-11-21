@@ -1,0 +1,80 @@
+FUNCTION search_accommodations(search_request)
+// Input: search_request = {lat, lon, type, radius}
+// Output: (element, error) tuple
+
+// Phase 1: Preparation
+EXTRACT lat, lon, type, radius 
+FROM search_request
+
+SET overpass_servers = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter", 
+    "https://overpass.openstreetmap.ru/api/interpreter"
+]
+
+SET tourism_type = [acc_type, 'hotel', 'guest house', 'apartment', 'hostel']
+
+// Phase 2: Build query
+BUILD overpass_query AS:
+"""
+[out:json][timeout:20];
+(
+        node["tourism"~"^(type1|type2|...)$"]
+    (around: radius, lat, lon);
+        way["tourism"~"^(type1|type2|...)$"]
+    (around: radius, lat, lon);
+);
+out body 50;
+"""
+
+SET last_error = NULL
+
+// Phase 3: Retry Loop
+FOR EACH server_url IN overpass_servers DO
+    TRY:
+        // Send POST Request 
+        Response = HTTP_POST(
+            url = server_url,
+            data = {'data': overpass_query},
+            timeout = 25 seconds 
+            headers = {'User-Agent': 
+'BeachAccommodationFinder/1.0'}
+        )
+
+        // Check HTTP status
+
+        IF response.status_code = 200 THEN 
+            data = PARSE_JSON(response.body)
+
+            IF 'element' IN data AND lENGTH(data.elements) > 0 THEN
+
+            RETURN (data.elements, NULL) // Success
+            ELSE 
+                last_error = "Server is not returned result"
+                CONTINUE
+            END IF
+        ELSE IF response.status_code IN [504, 429] THEN 
+            last_error = "Server is overloading"
+            SLEEP(2 seconds)
+            CONTINUE
+        ELSE 
+            last_error = "HTTP error" + response.status_code
+            CONTINUE
+        END IF
+    CATCH TimeoutException:
+        last_error = "Server timeout"
+        CONTINUE
+
+    CATCH ConnectionException AS e:
+        last_error = "Connection error: " + e.message
+        CONTINUE
+
+    CATCH Exception AS e 
+        last_error = "Unknown error: " + e.message
+        CONTINUE
+    
+END FOR
+
+    // Phase 4: All Failed 
+    RETURN (NULL, "Cannot connect to API. Error: " + last_error)
+END FUNCTION
