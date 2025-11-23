@@ -1,0 +1,304 @@
+Beach Accommodation Finder
+Step 5: Searching (OSM Overpass API) - Presentation File
+Author: (Your Name Here)
+Date: (Fill in for presentation)
+
+============================================================
+1. PURPOSE
+============================================================
+The Search step retrieves raw accommodation Points of Interest (POIs) near a beach center from OpenStreetMap (OSM). It transforms a user’s high‑level location + preferences into a spatial query that returns candidate places (nodes/ways) tagged with tourism-related metadata.
+
+Goal:
+- Input: search_request (lat, lon, type, tags, radius)
+- Output: raw OSM elements (list of dicts) OR error message
+- Guarantees: Attempts multiple Overpass servers (retry + fallback). If all fail, optionally fallback to Nominatim simple search.
+
+Why this matters:
+- Quality of downstream steps (Normalize → Filter → Rank) depends on breadth and correctness of retrieved raw elements.
+- Avoids single point of failure using multiple Overpass mirrors.
+
+============================================================
+2. HIGH-LEVEL FLOW (SEARCH ONLY)
+============================================================
+User Input (Beach + Type + Ambiance) 
+  ↓ (Previous steps: Clean + Geocode + Normalize filters + Build request)
+Search Request (lat, lon, radius=5000, type='guest_house', tags=[...])
+  ↓
+Construct Overpass QL query (node/way with tourism tag)
+  ↓
+Retry Loop over Overpass Instances:
+  1) overpass-api.de
+  2) overpass.kumi.systems
+  3) overpass.openstreetmap.ru
+     • If success & elements > 0 → return elements
+     • If success but empty → try next
+     • If timeout / HTTP 504 / HTTP 429 or other error → wait 2s → next
+  ↓ (All failed?)
+Fallback: Nominatim Search (“hotel Vũng Tàu” etc.)
+  ↓
+Convert Nominatim JSON → Overpass-like elements structure
+  ↓
+Return elements OR error message
+
+============================================================
+3. KEY FUNCTION: search_accommodations (backend_execution.py)
+============================================================
+Signature:
+    def search_accommodations(search_request: Dict) -> Tuple[Optional[List], Optional[str]]
+
+Input (search_request keys):
+- lat: float (center latitude)
+- lon: float (center longitude)
+- type: normalized tourism type (e.g. guest_house, hotel, resort)
+- radius: search radius in meters (default 5000)
+- tags: list of ambiance tags (not directly applied in query—used later in filtering)
+
+Process details:
+1. Expand tourism types:
+   tourism_types = [acc_type, 'hotel', 'guest_house', 'apartment', 'hostel']
+   Rationale: Data inconsistency in OSM; broadens recall.
+
+2. Build Overpass QL query:
+   Example (simplified):
+   [out:json][timeout:20];
+   (
+      node["tourism"~"^(guest_house|hotel|apartment|hostel)$"](around:5000,10.3428,107.0839);
+      way ["tourism"~"^(guest_house|hotel|apartment|hostel)$"](around:5000,10.3428,107.0839);
+   );
+   out body 50;
+
+   Features:
+   - [out:json] → JSON output
+   - [timeout:20] → server side query timeout
+   - node/way → include both point and polygon features
+   - (around:radius,lat,lon) → radial spatial search
+   - Regex on “tourism” tag ensures flexible matching
+   - out body 50 → limit volume
+
+3. Retry Pattern:
+   for server_url in overpass_servers:
+       POST query (timeout=25 client-side)
+       if 200:
+          if elements exist → return
+          else → continue (empty result from this server)
+       elif 504 or 429:
+          record error, sleep(2), continue
+       else:
+          record HTTP error, continue
+   Exceptions (Timeout, RequestException, generic) are caught; loop continues.
+
+4. Failure Case:
+   If all servers fail → returns (None, "Không thể kết nối Overpass API. Lỗi cuối: ...")
+
+============================================================
+4. FALLBACK: search_accommodations_nominatim_fallback
+============================================================
+Purpose:
+- When Overpass completely fails, provide partial results via Nominatim.
+- Simpler search (no complex tag logic). Example query string built from type + location name.
+
+Process:
+- GET https://nominatim.openstreetmap.org/search
+  params: q = "hotel Vũng Tàu", format=json, limit=20
+- For each result with lat/lon:
+  Build pseudo-element:
+    {
+      'id': place_id,
+      'type': 'node',
+      'lat': ...,
+      'lon': ...,
+      'tags': {
+        'name': display_name,
+        'tourism': 'hotel'   # simplified tag assumption
+      }
+    }
+- Returns list compatible with Overpass output so downstream normalizer does not branch.
+
+Trade-offs:
+- Less precise than Overpass (no radius filtering in same way, may include unrelated results).
+- Good enough to keep user experience functional.
+
+============================================================
+5. OVERPASS QUERY EXAMPLE (FULL)
+============================================================
+For location: lat=10.3428, lon=107.0839, radius=5000, acc_type='guest_house'
+
+[out:json][timeout:20];
+(
+  node["tourism"~"^(guest_house|hotel|guest_house|apartment|hostel)$"](around:5000,10.3428,107.0839);
+  way ["tourism"~"^(guest_house|hotel|guest_house|apartment|hostel)$"](around:5000,10.3428,107.0839);
+);
+out body 50;
+
+(Notice duplicate guest_house in regex due to insertion order—harmless but can be cleaned.)
+
+============================================================
+6. DESIGN PATTERNS USED
+============================================================
+Pattern 1: Retry with Fallback Mirrors
+- Mirrors: overpass-api.de → overpass.kumi.systems → overpass.openstreetmap.ru
+- Reason: Overpass instances often rate-limit or temporarily fail.
+- Benefit: High resilience without complex circuit breakers.
+
+Pattern 2: Graceful Degradation
+- If real Overpass search fails, degrade to Nominatim (lower fidelity) rather than hard-fail.
+
+Pattern 3: Separation of Concerns
+- search_accommodations only fetches raw elements (no filtering or ranking).
+- Downstream steps (normalize_osm_data, filter_results, rank_results) remain independent.
+
+Pattern 4: Uniform Output Abstraction
+- Both Overpass and Nominatim produce elements that feed the same normalization path.
+
+============================================================
+7. ERROR & EDGE CASE HANDLING
+============================================================
+Types of failures:
+- Network timeout (request > 25s) → next server
+- HTTP 504 (Gateway Timeout) → record + wait 2s → next
+- HTTP 429 (Too Many Requests) → record + wait 2s → next
+- Empty elements (valid but no data) → try next server
+- All servers fail → fallback OR final error
+
+Message surfaces:
+- App UI shows warnings if no results (encourages user to change type or location).
+- Logs (optional enhancement) could capture server response times.
+
+Potential improvements:
+- Add exponential backoff (sleep increasing: 2s, 4s, 6s) under continuous 429.
+- Deduplicate regex types before building query.
+- Cache frequent queries (same beach within timeframe) to reduce load.
+
+============================================================
+8. EXAMPLE RUN (MOCK)
+============================================================
+Input (after previous steps):
+search_request = {
+  'location_name': 'Vũng Tàu',
+  'lat': 10.3428,
+  'lon': 107.0839,
+  'type': 'guest_house',
+  'tags': ['beachfront', 'quiet'],
+  'radius': 5000,
+  'max_results': 10
+}
+
+Mock Raw Overpass-like elements returned (simplified):
+[
+  { id: 101, type: 'node', lat: 10.3458, lon: 107.0859,
+    tags: { name: 'Homestay Blue', tourism: 'guest_house', amenity: 'lodging' } },
+  { id: 102, type: 'node', lat: 10.3548, lon: 107.0789,
+    tags: { name: 'Resort Paradise', tourism: 'resort', building: 'resort' } },
+  { id: 103, type: 'node', lat: 10.3828, lon: 107.0839,
+    tags: { name: 'Guest House Peaceful', tourism: 'guest_house' } },
+  { id: 104, type: 'node', lat: 10.4028, lon: 107.0839,
+    tags: { name: 'Far Hotel', tourism: 'hotel' } },    # likely filtered later (distance)
+  { id: 105, type: 'node', lat: 10.3408, lon: 107.0809,
+    tags: { tourism: 'apartment' } }                    # unnamed fallback
+]
+
+Next steps (not part of Step 5 but context):
+- normalize_osm_data → uniform objects with id, name, location, type, tags
+- filter_results → remove 'Far Hotel' if beyond 5km, evaluate tag matches
+- rank_results → proximity + tag matches + type match + name bonus
+
+============================================================
+9. QUESTIONS & ANSWERS (FOR PRESENTATION)
+============================================================
+Q1: Why use multiple tourism types in the query instead of only the user’s chosen type?
+A1: OSM tagging is inconsistent; broadening types increases recall so the filter + rank can decide later.
+
+Q2: Why limit the output to 50 elements?
+A2: Prevents large payload latency and stays polite to public Overpass servers (rate/resource conservation).
+
+Q3: What is the difference between node and way?
+A3: node = single coordinate point; way = polygon or line (accommodation area). We include both to avoid missing entries (some hotels mapped as ways).
+
+Q4: Why do we wait 2 seconds after a 429 or 504?
+A4: Courtesy delay to reduce server stress and avoid immediate repeated rate-limit hits.
+
+Q5: Why is Nominatim not used first?
+A5: Nominatim is optimized for geocoding (place lookup), not complex tag-based spatial queries. Overpass is purpose-built for data extraction.
+
+Q6: What happens if all servers return empty results (not errors)?
+A6: The system cycles through all servers; if still empty, returns a warning encouraging user to broaden search criteria.
+
+Q7: Could we pre-check connectivity?
+A7: Possible, but overhead usually outweighs benefit. Retry pattern already handles connectivity gracefully.
+
+Q8: How can performance be improved?
+A8: Introduce caching, narrow radius, precompile regex, or asynchronous parallel server queries (rather than sequential fallback).
+
+Q9: How do we ensure data freshness?
+A9: Overpass mirrors sync OSM periodically; using multiple mirrors increases chance at up-to-date data. For strict freshness, choose the fastest updated instance (research needed).
+
+Q10: Security concerns?
+A10: Minimal; requests are outbound only. Must sanitize any user input if expanding query complexity (current usage is controlled format).
+
+============================================================
+10. EXTENSIBILITY NOTES
+============================================================
+Future enhancements:
+- Parallel fetch from all Overpass mirrors → pick first successful (race).
+- Tag weight adaptation: gather usage analytics to auto-adjust which tourism types are most fruitful per region.
+- Incorporate additional “amenity” tags in query phase (e.g. spa, restaurant) for richer dataset.
+- Integrate local caching layer (e.g. SQLite + TTL) for repeated searches in demonstration scenarios.
+
+============================================================
+11. PRESENTATION TIPS
+============================================================
+Slide segmentation suggestion:
+1. Problem & Goal (What is Step 5?)
+2. Query Anatomy (Show Overpass QL snippet)
+3. Retry & Fallback Diagram (3 servers → fallback)
+4. Example Run (Input → Raw Elements)
+5. Error Handling & Why It Matters
+6. Q&A (Top 3 most relevant questions)
+7. Transition to Normalization / Filtering (tease next step)
+
+============================================================
+12. MINI ASCII DIAGRAM (OPTIONAL)
+============================================================
+              +------------------+
+User Filters →| search_request   | (lat, lon, type, radius, tags)
+              +--------+---------+
+                       |
+                       v
+              +------------------+
+              | Build Overpass   |
+              | QL Query         |
+              +--------+---------+
+                       |
+                       v
+          +-------------------------------+
+          | Retry Overpass Mirrors        |
+          | 1) overpass-api.de            |
+          | 2) overpass.kumi.systems      |
+          | 3) overpass.openstreetmap.ru  |
+          +--------+----------------------+
+                   | success
+                   v
+         (elements) raw list → next step
+                   |
+                   | all fail
+                   v
+          +-------------------+
+          | Nominatim Fallback|
+          | basic POI search  |
+          +-------------------+
+                   |
+                   v
+         (elements) normalized later
+
+============================================================
+13. QUICK CHECKLIST (DEMO SCRIPT)
+============================================================
+☐ Show input (Vũng Tàu, Homestay, gần biển, yên tĩnh)  
+☐ Display constructed Overpass query  
+☐ Show retry attempts (simulate one failure)  
+☐ Present final raw elements (5 lines)  
+☐ Transition: “These now feed normalization…”
+
+============================================================
+END OF FILE
+============================================================

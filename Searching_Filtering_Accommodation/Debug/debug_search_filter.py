@@ -1,276 +1,294 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
 """
-Debug helper: focused on SEARCH and FILTER steps.
+Debug helper: Focus on SEARCH & FILTER with optional Overpass -> Nominatim fallback.
 
-This version robustly locates the project source directory by walking
-up from the script location to find a folder that contains the expected
-module `src/input_processing.py` (or a `beach-accommodation-finder/src` path).
-It then inserts that parent to sys.path so imports work regardless of CWD.
+Usage (mock):
+  python debug_search_filter.py --input "da lat"
 
-Usage:
-  # mock mode (default, no network)
-  python debug_search_filter.py
+Usage (live Overpass + fallback):
+  python debug_search_filter.py --live --input "đà lạt" --radius 15000 --type "Homestay" --budget "Rẻ"
 
-  # live mode (use real Overpass/Nominatim calls) - network required
-  DEBUG_MODE=live python debug_search_filter.py
-  # or
-  python debug_search_filter.py --live
+Optional:
+  DEBUG_MODE=live python debug_search_filter.py --input "nha trang" --radius 12000
+
+Features:
+ - Auto finds project root containing 'src'
+ - Live mode: tries Overpass servers (logs each attempt)
+ - On total failure: calls Nominatim fallback (simple POI search)
+ - Adjustable radius via --radius
 """
+
 import os
 import sys
 import json
 import time
-from pprint import pformat
+import argparse
+from typing import List, Dict, Optional, Tuple
 
-# ---------------------------
-# Robust project root discovery
-# ---------------------------
-def find_and_add_src_to_path(max_levels=6):
-    """
-    Walk upwards from this file directory up to `max_levels` parents,
-    looking for:
-      - a directory that contains 'src/input_processing.py', OR
-      - a directory that contains 'beach-accommodation-finder/src'
-    If found, insert that directory (the one that contains 'src') into sys.path
-    and return the path added. If not found, return None.
-    """
-    current = os.path.abspath(os.path.dirname(__file__))
-    for _ in range(max_levels + 1):
-        # Candidate: current/src
-        candidate_src = os.path.join(current, "src")
-        candidate_beach = os.path.join(current, "beach-accommodation-finder", "src")
-        # Check for expected module file
-        if os.path.isdir(candidate_src) and os.path.isfile(os.path.join(candidate_src, "input_processing.py")):
-            if current not in sys.path:
-                sys.path.insert(0, current)
-            return current
-        if os.path.isdir(candidate_beach) and os.path.isfile(os.path.join(candidate_beach, "input_processing.py")):
-            parent = os.path.join(current, "beach-accommodation-finder")
-            if parent not in sys.path:
-                sys.path.insert(0, parent)
-            return parent
-        # move up one directory
-        parent = os.path.dirname(current)
-        if parent == current:
+# --------------------------------------------------
+# Locate project root containing src/
+# --------------------------------------------------
+def find_src_root(max_levels: int = 8) -> Optional[str]:
+    cur = os.path.abspath(os.path.dirname(__file__))
+    for _ in range(max_levels):
+        candidate = os.path.join(cur, "src", "input_processing.py")
+        if os.path.isfile(candidate):
+            return cur
+        # also check if inside beach-accommodation-finder subfolder
+        nested = os.path.join(cur, "beach-accommodation-finder", "src", "input_processing.py")
+        if os.path.isfile(nested):
+            return os.path.join(cur, "beach-accommodation-finder")
+        parent = os.path.dirname(cur)
+        if parent == cur:
             break
-        current = parent
+        cur = parent
     return None
 
-added = find_and_add_src_to_path()
-if added:
-    print(f"[DEBUG] Added to sys.path: {added}")
+root = find_src_root()
+if root and root not in sys.path:
+    sys.path.insert(0, root)
+    print(f"[PATH] Added project root to sys.path: {root}")
 else:
-    print("[WARNING] Could not automatically locate 'src/input_processing.py' in parent folders.")
-    print("If imports still fail, run the script from the repository root or set PYTHONPATH.")
-    print("Current working directory:", os.getcwd())
-    print("Current sys.path (first 6 entries):")
-    for p in sys.path[:6]:
-        print("  ", p)
+    print("[PATH WARNING] Could not auto-detect src/ structure. Imports may fail.")
 
-# ---------------------------
-# Now attempt imports
-# ---------------------------
+# --------------------------------------------------
+# Imports
+# --------------------------------------------------
 try:
-    from src.input_processing import normalize_filters, build_search_request, validate_and_geocode, clean_location_input
-    from src.backend_execution import search_accommodations, normalize_osm_data, filter_results
+    from src.input_processing import (
+        normalize_filters,
+        build_search_request,
+        validate_and_geocode,
+        clean_location_input
+    )
+    from src.backend_execution import (
+        search_accommodations,
+        search_accommodations_nominatim_fallback,
+        normalize_osm_data,
+        filter_results
+    )
     from src.utils import format_distance
 except Exception as e:
-    print("\nERROR importing project modules after attempting to fix sys.path.")
-    print("Exception:", e)
-    print("Hint: make sure this repository has a 'src' folder containing input_processing.py, or run this script from repository root.")
+    print("[IMPORT ERROR]", e)
     raise
 
-# ---------------------------
-# Demo / Mock data defaults
-# ---------------------------
-DEFAULT_RAW_INPUT = "vung tau"
-DEFAULT_BUDGET = "Rẻ"
-DEFAULT_TYPE = "Homestay"
-DEFAULT_AMBIANCE = "gần biển, yên tĩnh"
-
-def build_search_request_from_inputs(cleaned_name, geo_data, budget, acc_type, ambiance):
-    """Builds search_request dict consistent with app.py/build_search_request"""
-    filters = normalize_filters(budget, acc_type, ambiance)
-    search_request = {
-        'location_name': geo_data.get('name', cleaned_name) if geo_data else cleaned_name,
-        'lat': geo_data.get('lat') if geo_data else 0.0,
-        'lon': geo_data.get('lon') if geo_data else 0.0,
-        'budget': filters.get('budget'),
-        'type': filters.get('type'),
-        'tags': filters.get('tags'),
-        'radius': 5000,
-        'max_results': 10
+# --------------------------------------------------
+# Helpers
+# --------------------------------------------------
+def build_search_request_manual(cleaned_name: str,
+                                geo_data: Dict,
+                                filters: Dict,
+                                radius: int) -> Dict:
+    return {
+        'location_name': geo_data.get('name', cleaned_name),
+        'lat': geo_data['lat'],
+        'lon': geo_data['lon'],
+        'budget': filters['budget'],
+        'type': filters['type'],
+        'tags': filters['tags'],
+        'radius': radius,
+        'max_results': 50
     }
-    return search_request
 
-def run_search(search_request, live=False):
+def run_overpass(search_request: Dict) -> Tuple[List, Optional[str], Dict]:
     """
-    Run search step. If live=False returns mocked OSM-like elements.
-    Returns (elements_list, error_message)
-    Also prints each raw element line-by-line.
+    Calls search_accommodations; returns (elements, error, diagnostics)
+    diagnostics: { 'attempts': [ {server, status, error, duration} ], 'total_time': float }
     """
-    print("\n--- SEARCH STEP ---")
-    print(f"Search request: location={search_request['location_name']}, lat={search_request['lat']}, lon={search_request['lon']}, type={search_request['type']}, tags={search_request['tags']}, radius={search_request['radius']}")
-    if live:
-        print("Mode: LIVE - calling search_accommodations (Overpass)")
-        elements, err = search_accommodations(search_request)
-        if err:
-            print(f"[SEARCH ERROR] {err}")
-        if not elements:
-            print("[SEARCH] No elements returned from Overpass.")
-            return [], err
-        print(f"[SEARCH] Raw elements returned: {len(elements)}")
-        for i, el in enumerate(elements, 1):
-            summary = {
-                'idx': i,
-                'id': el.get('id'),
-                'type': el.get('type'),
-                'lat': el.get('lat'),
-                'lon': el.get('lon'),
-                'name': el.get('tags', {}).get('name')
-            }
-            print(json.dumps(summary, ensure_ascii=False))
-        return elements, None
-    else:
-        print("Mode: MOCK - generating sample OSM-like elements")
-        lat = search_request['lat'] or 10.3428
-        lon = search_request['lon'] or 107.0839
-        elements = [
-            {'id': 101, 'type': 'node', 'lat': lat + 0.003, 'lon': lon + 0.002, 'tags': {'name': 'Homestay Blue', 'tourism': 'guest_house', 'amenity': 'lodging'}},
-            {'id': 102, 'type': 'node', 'lat': lat + 0.012, 'lon': lon - 0.005, 'tags': {'name': 'Resort Paradise', 'tourism': 'resort', 'building': 'resort'}},
-            {'id': 103, 'type': 'node', 'lat': lat + 0.04,  'lon': lon,       'tags': {'name': 'Guest House Peaceful', 'tourism': 'guest_house', 'amenity': 'hotel'}},
-            {'id': 104, 'type': 'node', 'lat': lat + 0.06,  'lon': lon,       'tags': {'name': 'Far Hotel', 'tourism': 'hotel'}},  # outside radius
-            {'id': 105, 'type': 'node', 'lat': lat - 0.002, 'lon': lon - 0.003, 'tags': {'tourism': 'apartment'}}  # unnamed
-        ]
-        print(f"[SEARCH MOCK] Raw elements (count={len(elements)}):")
-        for i, el in enumerate(elements, 1):
-            summary = {
-                'idx': i,
-                'id': el.get('id'),
-                'type': el.get('type'),
-                'lat': el.get('lat'),
-                'lon': el.get('lon'),
-                'name': el.get('tags', {}).get('name', 'Unnamed')
-            }
-            print(json.dumps(summary, ensure_ascii=False))
-        return elements, None
+    # We replicate internal logic by temporarily timing calls.
+    attempts_log = []
+    start_total = time.time()
 
-def normalize_results(osm_elements):
-    """Call normalize_osm_data and print each normalized accommodation one per line."""
-    print("\n--- NORMALIZE STEP ---")
+    # Because search_accommodations already loops internally,
+    # we just call it once; but we cannot see per-attempt details
+    # => For richer logging, you'd instrument backend_execution.py.
+    # Here we just call and treat overall fail as single entry.
+    elements, err = search_accommodations(search_request)
+    duration = time.time() - start_total
+    attempts_log.append({
+        "server": "internal_loop (multiple)",
+        "status": "OK" if elements else "FAIL",
+        "error": err,
+        "duration_sec": round(duration, 2)
+    })
+    diagnostics = {
+        "attempts": attempts_log,
+        "total_time": round(duration, 2)
+    }
+    return elements or [], err, diagnostics
+
+def run_nominatim_fallback(search_request: Dict) -> Tuple[List, Optional[str]]:
+    return search_accommodations_nominatim_fallback(search_request)
+
+def normalize(elements: List[Dict]) -> List[Dict]:
     try:
-        accs = normalize_osm_data(osm_elements)
+        return normalize_osm_data(elements)
     except Exception as e:
-        print(f"[NORMALIZE ERROR] {e}")
-        accs = []
-    print(f"[NORMALIZE] Normalized accommodations (count={len(accs)}):")
-    for i, a in enumerate(accs, 1):
-        line = {
-            'idx': i,
-            'id': a.get('id'),
-            'name': a.get('name'),
-            'type': a.get('type'),
-            'location': a.get('location'),
-            'tags': a.get('tags')
-        }
-        print(json.dumps(line, ensure_ascii=False))
-    return accs
+        print("[NORMALIZE ERROR]", e)
+        return []
 
-def run_filter(normalized_accommodations, search_request):
-    """Run filter_results and print each filtered result one per line (with distance)."""
-    print("\n--- FILTER STEP ---")
+def do_filter(accs: List[Dict], search_request: Dict) -> List[Dict]:
     try:
-        filtered = filter_results(normalized_accommodations, search_request)
+        return filter_results(accs, search_request)
     except Exception as e:
-        print(f"[FILTER ERROR] {e}")
-        filtered = []
-    print(f"[FILTER] Items after filter (count={len(filtered)}):")
-    for i, a in enumerate(filtered, 1):
-        line = {
-            'rank_candidate_idx': i,
-            'id': a.get('id'),
-            'name': a.get('name'),
-            'type': a.get('type'),
-            'distance_km': round(a.get('distance', 0), 3),
-            'distance_display': format_distance(a.get('distance', 0)),
-            'tags': a.get('tags')
-        }
-        print(json.dumps(line, ensure_ascii=False))
-    return filtered
+        print("[FILTER ERROR]", e)
+        return []
 
-def demo_flow(raw_input=DEFAULT_RAW_INPUT, budget=DEFAULT_BUDGET, acc_type=DEFAULT_TYPE, ambiance=DEFAULT_AMBIANCE, live=False):
-    """
-    Full focused flow: clean (mocked if not live), geocode (mocked if not live),
-    build request, run_search, normalize, run_filter.
-    """
-    print("\n=== DEMO: SEARCH & FILTER FLOW ===")
-    print(f"Inputs: raw_input='{raw_input}', budget='{budget}', type='{acc_type}', ambiance='{ambiance}'")
-    # Clean location (mocked unless live and GEMINI configured)
+# --------------------------------------------------
+# Main demo flow
+# --------------------------------------------------
+def demo_flow(raw_input: str,
+              budget: str,
+              acc_type: str,
+              ambiance: str,
+              radius: int,
+              live: bool):
+    print("\n=== DEMO: SEARCH & FILTER (FOCUS) ===")
+    print(f"[INPUT] raw='{raw_input}' budget='{budget}' type='{acc_type}' ambiance='{ambiance}' radius={radius}m live={live}")
+
+    # 1. Clean input (optional)
     cleaned = raw_input
-    if live:
+    if live and os.getenv("GEMINI_API_KEY"):
         try:
-            if 'GEMINI_API_KEY' in os.environ:
-                cleaned_res, err = clean_location_input(raw_input, os.environ.get('GEMINI_API_KEY'))
-                if cleaned_res and not err:
-                    cleaned = cleaned_res
-                    print(f"[CLEAN] Gemini cleaned -> {cleaned}")
-                else:
-                    print("[CLEAN] Gemini returned error or empty, using raw input")
+            cleaned_res, err = clean_location_input(raw_input, os.getenv("GEMINI_API_KEY"))
+            if cleaned_res and not err:
+                cleaned = cleaned_res
+                print(f"[CLEAN] Gemini cleaned -> '{cleaned}'")
             else:
-                print("[CLEAN] GEMINI_API_KEY not set -> skipping AI cleaning")
+                print("[CLEAN] Gemini error or empty; keep raw input")
         except Exception as e:
-            print(f"[CLEAN ERROR] {e} -> using raw input")
+            print("[CLEAN ERROR]", e)
+    else:
+        print("[CLEAN] Skip AI cleaning (mock or no key)")
 
-    # Geocode (mocked unless live)
+    # 2. Geocode
     geo_data = None
     if live:
         try:
             geo_data, ge_err = validate_and_geocode(cleaned)
             if geo_data:
-                print(f"[GEOCODE] Found: {geo_data.get('name')} lat={geo_data.get('lat')} lon={geo_data.get('lon')}")
+                print(f"[GEOCODE] Found: {geo_data['name']} (lat={geo_data['lat']}, lon={geo_data['lon']})")
             else:
-                print(f"[GEOCODE] No geocode result: {ge_err}")
+                print(f"[GEOCODE] No result: {ge_err}")
         except Exception as e:
-            print(f"[GEOCODE ERROR] {e}")
-            geo_data = None
+            print("[GEOCODE ERROR]", e)
 
     if not geo_data:
-        geo_data = {'name': cleaned, 'lat': 10.3428, 'lon': 107.0839, 'type': 'city', 'importance': 0.8}
-        print(f"[GEOCODE MOCK] Using: {geo_data}")
+        # Mock fallback center (Đà Lạt / Cà Mau sẽ khác, đây chỉ là ví dụ)
+        defaults = {
+            "đà lạt": (11.9404, 108.4589),
+            "da lat": (11.9404, 108.4589),
+            "cà mau": (9.1766, 105.1524),
+            "ca mau": (9.1766, 105.1524),
+            "nha trang": (12.2388, 109.1967)
+        }
+        key = cleaned.lower()
+        latlon = defaults.get(key, (10.3428, 107.0839))
+        geo_data = {
+            "name": cleaned,
+            "lat": latlon[0],
+            "lon": latlon[1],
+            "type": "city",
+            "importance": 0.5
+        }
+        print(f"[GEOCODE MOCK] Using fallback center: {geo_data}")
 
-    # Build request
-    search_request = build_search_request_from_inputs(cleaned, geo_data, budget, acc_type, ambiance)
+    # 3. Normalize filters
+    filters = normalize_filters(budget, acc_type, ambiance)
+    print(f"[FILTER NORMALIZE] => {filters}")
 
-    # Search
-    elements, err = run_search(search_request, live=live)
-    if not elements:
-        print("[DEMO] Search returned no elements. Exiting demo.")
-        return
+    # 4. Build search_request (override radius)
+    search_request = build_search_request_manual(cleaned, geo_data, filters, radius)
+    print(f"[SEARCH REQUEST] => {json.dumps(search_request, ensure_ascii=False)}")
 
-    # Normalize
-    normalized = normalize_results(elements)
-    if not normalized:
-        print("[DEMO] No normalized accommodations. Exiting demo.")
-        return
+    # 5. Overpass search
+    elements, err, diag = run_overpass(search_request) if live else (generate_mock_elements(search_request), None, {"attempts": [], "total_time": 0})
+    if live:
+        print(f"[OVERPASS DIAGNOSTICS] total_time={diag['total_time']}s")
+        for a in diag["attempts"]:
+            print(f"  - attempt: server={a['server']} status={a['status']} duration={a['duration_sec']}s error={a['error']}")
+    print(f"[RAW ELEMENTS] count={len(elements)}")
+    if not elements and live:
+        print("[INFO] Overpass failed or empty → trying Nominatim fallback...")
+        fallback_elements, fb_err = run_nominatim_fallback(search_request)
+        if fallback_elements:
+            print(f"[FALLBACK NOMINATIM] count={len(fallback_elements)}")
+            elements = fallback_elements
+        else:
+            print(f"[FALLBACK ERROR] {fb_err}")
+            print("[STOP] No data from Overpass or Nominatim.")
+            return
 
-    # Filter
-    filtered = run_filter(normalized, search_request)
-    print("\n=== DEMO COMPLETE ===")
-    return {
-        'search_request': search_request,
-        'raw_elements': elements,
-        'normalized': normalized,
-        'filtered': filtered
-    }
+    # Print each raw element (compact)
+    for i, el in enumerate(elements, 1):
+        print(json.dumps({
+            "raw_idx": i,
+            "id": el.get("id"),
+            "type": el.get("type"),
+            "lat": el.get("lat"),
+            "lon": el.get("lon"),
+            "name": el.get("tags", {}).get("name", "Unnamed"),
+            "tourism": el.get("tags", {}).get("tourism")
+        }, ensure_ascii=False))
 
+    # 6. Normalize
+    accs = normalize(elements)
+    print(f"[NORMALIZED] count={len(accs)}")
+    for i, a in enumerate(accs, 1):
+        print(json.dumps({
+            "norm_idx": i,
+            "id": a["id"],
+            "name": a["name"],
+            "type": a["type"],
+            "tags": a["tags"],
+            "lat": a["location"][0],
+            "lon": a["location"][1]
+        }, ensure_ascii=False))
+
+    # 7. Filter
+    filtered = do_filter(accs, search_request)
+    print(f"[FILTERED] count={len(filtered)}")
+    for i, a in enumerate(filtered, 1):
+        print(json.dumps({
+            "flt_idx": i,
+            "name": a["name"],
+            "type": a["type"],
+            "distance_km": round(a["distance"], 3),
+            "distance_display": format_distance(a["distance"]),
+            "tags": a["tags"]
+        }, ensure_ascii=False))
+
+    print("\n=== DONE (SEARCH & FILTER) ===")
+
+def generate_mock_elements(search_request: Dict) -> List[Dict]:
+    lat = search_request['lat']
+    lon = search_request['lon']
+    return [
+        {'id': 1, 'type': 'node', 'lat': lat + 0.003, 'lon': lon + 0.002, 'tags': {'name': 'Homestay Blue', 'tourism': 'guest_house'}},
+        {'id': 2, 'type': 'node', 'lat': lat + 0.012, 'lon': lon - 0.005, 'tags': {'name': 'Resort Paradise', 'tourism': 'resort'}},
+        {'id': 3, 'type': 'node', 'lat': lat + 0.04,  'lon': lon,        'tags': {'name': 'Guest House Peaceful', 'tourism': 'guest_house'}},
+        {'id': 4, 'type': 'node', 'lat': lat + 0.06,  'lon': lon,        'tags': {'name': 'Far Hotel', 'tourism': 'hotel'}},
+        {'id': 5, 'type': 'node', 'lat': lat - 0.002, 'lon': lon - 0.003, 'tags': {'tourism': 'apartment'}}
+    ]
+
+# --------------------------------------------------
+# CLI
+# --------------------------------------------------
 if __name__ == "__main__":
-    import argparse
-    parser = argparse.ArgumentParser(description="Debug Search & Filter")
-    parser.add_argument("--live", action="store_true", help="Run in live mode (call Overpass/Nominatim). Default: mock")
-    parser.add_argument("--input", type=str, default=DEFAULT_RAW_INPUT, help="Raw location input")
-    parser.add_argument("--budget", type=str, default=DEFAULT_BUDGET, help="Budget input")
-    parser.add_argument("--type", type=str, default=DEFAULT_TYPE, help="Accommodation type input")
-    parser.add_argument("--ambiance", type=str, default=DEFAULT_AMBIANCE, help="Ambiance input")
+    parser = argparse.ArgumentParser(description="Debug Search & Filter (live or mock)")
+    parser.add_argument("--live", action="store_true", help="Use live Overpass/Nominatim")
+    parser.add_argument("--input", type=str, default="đà lạt", help="Raw location input")
+    parser.add_argument("--budget", type=str, default="Rẻ")
+    parser.add_argument("--type", type=str, default="Homestay")
+    parser.add_argument("--ambiance", type=str, default="gần biển, yên tĩnh")
+    parser.add_argument("--radius", type=int, default=5000, help="Search radius in meters")
     args = parser.parse_args()
 
-    live_mode = args.live or (os.getenv("DEBUG_MODE", "").lower() == "live")
-    demo_flow(raw_input=args.input, budget=args.budget, acc_type=args.type, ambiance=args.ambiance, live=live_mode)
+    live_mode = args.live or os.getenv("DEBUG_MODE", "").lower() == "live"
+    demo_flow(raw_input=args.input,
+              budget=args.budget,
+              acc_type=args.type,
+              ambiance=args.ambiance,
+              radius=args.radius,
+              live=live_mode)
